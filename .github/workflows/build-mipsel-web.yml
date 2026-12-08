@@ -131,6 +131,45 @@ jobs:
           echo "=== Patched mipsel config ==="
           sed -n '/\[target.mipsel-unknown-linux-musl\]/,/^$/p' .cargo/config.toml
 
+      - name: Patch 64-bit atomics for 32-bit MIPS
+        run: |
+          set -euo pipefail
+          src="easytier-web/src/client_manager/mod.rs"
+          manifest="easytier-web/Cargo.toml"
+
+          # mipsel is a 32-bit target: std::sync::atomic::AtomicU64 does not
+          # exist there, so `use std::sync::atomic::AtomicU64` fails to resolve.
+          # The rest of the workspace already uses the atomic-shim crate for
+          # this exact reason; easytier-web was missed.
+          # Skip the rewrite if upstream has already switched this file over.
+          if grep -q 'AtomicU64' "$src" && ! grep -q '^use atomic_shim::AtomicU64;$' "$src"; then
+            sed -i 's/atomic::{AtomicU32, AtomicU64, Ordering},/atomic::{AtomicU32, Ordering},/' "$src"
+            sed -i '0,/^use dashmap::DashMap;$/s//use atomic_shim::AtomicU64;\nuse dashmap::DashMap;/' "$src"
+          fi
+
+          if ! grep -q '^use atomic_shim::AtomicU64;$' "$src"; then
+            echo "atomic_shim import was not inserted into $src" >&2
+            grep -n 'AtomicU64' "$src" >&2
+            exit 1
+          fi
+          if awk '/^use std::\{/,/^\};/' "$src" | grep -q 'AtomicU64'; then
+            echo "AtomicU64 still imported from std in $src" >&2
+            exit 1
+          fi
+
+          if ! grep -q '^atomic-shim' "$manifest"; then
+            sed -i '/^\[dependencies\]$/a atomic-shim.workspace = true' "$manifest"
+          fi
+          if ! grep -q '^atomic-shim' "$manifest"; then
+            echo "atomic-shim dependency missing from $manifest" >&2
+            exit 1
+          fi
+
+          echo "=== patched imports ==="
+          sed -n '1,25p' "$src"
+          echo "=== patched manifest ==="
+          sed -n '/^\[dependencies\]$/,+4p' "$manifest"
+
       - name: Build easytier-web (embed)
         env:
           RUSTC_BOOTSTRAP: 1
