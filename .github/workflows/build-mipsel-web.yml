@@ -1,0 +1,173 @@
+name: Build mipsel easytier-web-embed
+
+on:
+  workflow_dispatch:
+
+env:
+  TARGET: mipsel-unknown-linux-musl
+  MUSL_TARGET: mipsel-unknown-linux-muslsf
+  MUSL_CROSS_RELEASE: '20250520'
+  GCC_VERSION: '15.1.0'
+  CARGO_TERM_COLOR: never
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -qqy build-essential musl-tools file
+
+      - name: Setup protoc
+        uses: arduino/setup-protoc@v3
+        with:
+          version: '35.1'
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Setup Rust
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: 1.95
+          components: rust-src
+          target: wasm32-unknown-unknown
+          cache: false
+          rustflags: ''
+
+      - name: Install wasm-pack
+        uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-pack
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: 22
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v5
+        with:
+          version: 10
+          run_install: false
+
+      - name: Install and build frontend
+        run: |
+          set -euo pipefail
+          pnpm install
+
+          # Build order matters: frontend-lib and the config wasm bundle are
+          # consumed by the other two packages. The upstream workspace no
+          # longer has easytier-web/package.json, so select packages by name
+          # instead of by path glob.
+          pnpm --filter easytier-frontend-lib build
+          pnpm --filter easytier-config-generator build
+          pnpm --filter easytier-frontend build
+
+          test -f easytier-web/frontend/dist/index.html
+          test -f easytier-web/config-generator/dist/index.html
+
+          mkdir -p easytier-web/frontend/dist/config-generator
+          cp -R easytier-web/config-generator/dist/. easytier-web/frontend/dist/config-generator/
+          test -f easytier-web/frontend/dist/config-generator/index.html
+
+          echo "=== Frontend dist ==="
+          du -sh easytier-web/frontend/dist
+          ls -la easytier-web/frontend/dist/
+
+      - name: Download musl GCC toolchain
+        run: |
+          mkdir -p ./musl_gcc
+          wget --inet4-only -q --show-progress -c \
+            "https://github.com/cross-tools/musl-cross/releases/download/${MUSL_CROSS_RELEASE}/${MUSL_TARGET}.tar.xz" \
+            -P ./musl_gcc/
+          tar xf "./musl_gcc/${MUSL_TARGET}.tar.xz" -C ./musl_gcc/
+          sudo chown -R "$(id -u):$(id -g)" ./musl_gcc
+          chmod -R u+rw ./musl_gcc
+
+          TOOLCHAIN_DIR="$(pwd)/musl_gcc/${MUSL_TARGET}"
+          echo "TOOLCHAIN_DIR=$TOOLCHAIN_DIR" >> "$GITHUB_ENV"
+          echo "$TOOLCHAIN_DIR/bin" >> "$GITHUB_PATH"
+
+          ln -sfn "$TOOLCHAIN_DIR/${MUSL_TARGET}/sysroot" ./musl_gcc/sysroot
+          SYSROOT_DIR="$(readlink -f ./musl_gcc/sysroot)"
+          echo "SYSROOT_DIR=$SYSROOT_DIR" >> "$GITHUB_ENV"
+          echo "BINDGEN_EXTRA_CLANG_ARGS_mipsel_unknown_linux_musl=--sysroot=$SYSROOT_DIR -I$TOOLCHAIN_DIR/include" >> "$GITHUB_ENV"
+
+          # mipsel has no compiler-builtins for these helpers, and libunwind is
+          # missing from the bundle. Reuse libgcc_eh as libunwind and pack the
+          # three objects into libctz, which .cargo/config.toml links with -l ctz.
+          LIBGCC_DIR="$TOOLCHAIN_DIR/lib/gcc/${MUSL_TARGET}/${GCC_VERSION}"
+          if [ ! -d "$LIBGCC_DIR" ]; then
+            echo "libgcc directory not found: $LIBGCC_DIR" >&2
+            ls -la "$TOOLCHAIN_DIR/lib/gcc/${MUSL_TARGET}" >&2 || true
+            exit 1
+          fi
+          cd "$LIBGCC_DIR"
+          cp -f libgcc_eh.a libunwind.a
+          ar x libgcc.a _ctzsi2.o _clz.o _bswapsi2.o || true
+          ar rcs libctz.a _ctzsi2.o _clz.o _bswapsi2.o
+          cd "$GITHUB_WORKSPACE"
+          ls -la "$LIBGCC_DIR/libunwind.a" "$LIBGCC_DIR/libctz.a"
+
+      - name: Verify toolchain
+        run: |
+          which ${MUSL_TARGET}-gcc
+          ${MUSL_TARGET}-gcc --version
+          echo 'int main(){return 0;}' > /tmp/test.c
+          ${MUSL_TARGET}-gcc -static /tmp/test.c -o /tmp/test && echo "GCC works"
+          file /tmp/test
+
+      - name: Patch cargo config for absolute paths
+        run: |
+          test -f .cargo/config.toml
+          if ! grep -q 'target.mipsel-unknown-linux-musl' .cargo/config.toml; then
+            echo "mipsel target section missing from .cargo/config.toml" >&2
+            exit 1
+          fi
+          sed -i "s|\./musl_gcc|${GITHUB_WORKSPACE}/musl_gcc|g" .cargo/config.toml
+          echo "=== Patched mipsel config ==="
+          sed -n '/\[target.mipsel-unknown-linux-musl\]/,/^$/p' .cargo/config.toml
+
+      - name: Build easytier-web (embed)
+        env:
+          RUSTC_BOOTSTRAP: 1
+          CC_mipsel_unknown_linux_musl: ${{ github.workspace }}/musl_gcc/mipsel-unknown-linux-muslsf/bin/mipsel-unknown-linux-muslsf-gcc
+          CXX_mipsel_unknown_linux_musl: ${{ github.workspace }}/musl_gcc/mipsel-unknown-linux-muslsf/bin/mipsel-unknown-linux-muslsf-g++
+          AR_mipsel_unknown_linux_musl: ${{ github.workspace }}/musl_gcc/mipsel-unknown-linux-muslsf/bin/mipsel-unknown-linux-muslsf-ar
+        run: |
+          set -o pipefail
+          cargo build -r \
+            --target "$TARGET" \
+            -Z build-std=std,panic_abort \
+            --package=easytier-web \
+            --features=embed 2>&1 | tee build.log
+
+      - name: Show build errors on failure
+        if: failure()
+        run: |
+          echo "=== Last 200 lines of build log ==="
+          tail -200 build.log || true
+          echo ""
+          echo "=== Search for error keywords ==="
+          grep -i -E "error|cannot|failed|unsupported|undefined reference|linker" build.log | tail -50 || true
+
+      - name: Verify binary
+        run: |
+          ls -lh "./target/${TARGET}/release/easytier-web"
+          file "./target/${TARGET}/release/easytier-web"
+
+      - name: Upload binary
+        uses: actions/upload-artifact@v5
+        with:
+          name: easytier-web-embed-mipsel
+          path: ./target/${{ env.TARGET }}/release/easytier-web
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v5
+        with:
+          name: build-log
+          path: build.log
